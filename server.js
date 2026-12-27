@@ -1,8 +1,53 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), WebSocket = require('ws');
 const PORT = process.env.PORT || 8080, DB_FILE = path.join(__dirname, 'users.json');
-let usersDB = {};
-try { if (fs.existsSync(DB_FILE)) usersDB = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) {}
-const saveDB = () => { try { fs.writeFileSync(DB_FILE, JSON.stringify(usersDB, null, 2)); } catch (e) {} };
+// Переменные окружения имеют приоритет. REST URL вашей базы выглядит как https://имя-базы.upstash.io
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://upstash.io').replace(/\/+$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || 'gQAAAAAAAh4bAAIgcDFmNzQ5ZGY2ZGM4ZDA0M2E2OTZhM2QzY2JlNmNhMjY0Yg';
+const useRedis = !/^https?:\/\/upstash\.io$/.test(UPSTASH_URL);
+let usersDB = {}, dbReady = false, dirty = false, saving = false, saveTimer = null;
+const readFileDB = () => { try { return fs.existsSync(DB_FILE) ? JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) : {}; } catch (e) { return {}; } };
+
+async function redis(command, body) {
+  const res = await fetch(UPSTASH_URL + '/' + command, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer ' + UPSTASH_TOKEN }, body, signal: AbortSignal.timeout(8000) });
+  const data = await res.json();
+  if (!res.ok || data.error || !('result' in data)) throw new Error(data.error || 'HTTP ' + res.status);
+  return data.result;
+}
+
+async function loadDB() {
+  if (!useRedis) {
+    console.warn('ВНИМАНИЕ: не задан REST URL базы Upstash. Аккаунты пишутся в users.json и пропадут при перезапуске Render.');
+    usersDB = readFileDB(); dbReady = true; return;
+  }
+  try {
+    const stored = await redis('get/salt_users');
+    usersDB = stored ? JSON.parse(stored) : readFileDB(); // пустая база: переносим старый users.json
+    dbReady = true; console.log('Аккаунтов загружено из Redis: ' + Object.keys(usersDB).length);
+    if (!stored && Object.keys(usersDB).length) saveDB();
+  } catch (e) {
+    // пока база не прочитана, ничего не записываем, чтобы не затереть аккаунты
+    console.error('Upstash недоступен, повтор через 5 с:', e.message); setTimeout(loadDB, 5000);
+  }
+}
+
+// записи идут по одной и объединяются, чтобы старая версия не перетёрла новую
+async function flushDB() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (!useRedis || !dbReady || saving || !dirty) return;
+  saving = true; dirty = false;
+  try { await redis('set/salt_users', JSON.stringify(usersDB)); }
+  catch (e) { dirty = true; console.error('Не удалось сохранить аккаунты:', e.message); }
+  saving = false;
+  if (dirty && !saveTimer) saveTimer = setTimeout(flushDB, 3000);
+}
+function saveDB() {
+  if (!useRedis) { try { fs.writeFileSync(DB_FILE, JSON.stringify(usersDB, null, 2)); } catch (e) {} return; }
+  dirty = true;
+  if (!saveTimer) saveTimer = setTimeout(flushDB, 1000);
+}
+loadDB();
+// Render перед перезапуском шлёт SIGTERM: дописываем несохранённое
+process.on('SIGTERM', async () => { while (saving) await new Promise(r => setTimeout(r, 100)); await flushDB(); process.exit(0); });
 const hashPass = (p) => crypto.createHash('sha256').update(String(p)).digest('hex');
 const queues = { '1v1': [], '2v2': [], 'casual': [] }, rooms = new Map();
 let nextId = 1, casualTimer = null;
@@ -86,6 +131,7 @@ wss.on('connection', (ws) => {
 
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
+    if (!dbReady && ['register', 'login', 'sync_profile', 'get_leaderboard'].includes(m.type)) return send(ws, { type: 'auth_error', message: 'База аккаунтов ещё загружается, повторите через несколько секунд' });
     if (m.type === 'register') {
       const login = String(m.login || '').trim().toLowerCase(), pass = String(m.password || '');
       if (login.length < 3 || pass.length < 4) return send(ws, { type: 'auth_error', message: 'Логин от 3 символов, пароль от 4' });

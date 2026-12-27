@@ -20,7 +20,17 @@ function updateQueue(mode) {
   queues[mode].forEach(c => send(c.ws, { type: 'queue_status', mode, found: queues[mode].length, needed, minStart: mode === 'casual' ? 2 : needed }));
 }
 
+const lobbies = new Map(), capacity = { '1v1': 2, '2v2': 4, 'casual': 10 };
+function lobbyUpdate(l) { l.players.forEach(p => send(p.ws, { type: 'private_lobby', code: l.code, host: p === l.players[0], mapId: l.mapId, mode: l.mode, players: l.players.map(x => x.name) })); }
+function leaveLobby(c) {
+  const l = c.lobby && lobbies.get(c.lobby); c.lobby = null;
+  if (!l) return;
+  l.players = l.players.filter(p => p !== c);
+  if (!l.players.length) lobbies.delete(l.code); else lobbyUpdate(l);
+}
+
 function leaveQueues(c) {
+  leaveLobby(c);
   for (const m of Object.keys(queues)) {
     const i = queues[m].indexOf(c);
     if (i !== -1) { queues[m].splice(i, 1); updateQueue(m); }
@@ -28,10 +38,10 @@ function leaveQueues(c) {
   if (queues.casual.length < 2 && casualTimer) { clearTimeout(casualTimer); casualTimer = null; }
 }
 
-function createMatch(mode, list) {
+function createMatch(mode, list, chosenMap) {
   const id = 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-  const mapId = Math.floor(Math.random() * 3);
-  const room = { id, mode, mapId, players: [], score: new Array(2).fill(0), round: 1, bomb: false, timeUp: 0 };
+  const mapId = chosenMap ?? Math.floor(Math.random() * 3);
+  const room = { id, mode, mapId, players: [], score: new Array(2).fill(0), round: 1, bomb: false };
 
   list.forEach((c, idx) => {
     leaveQueues(c); c.roomId = id; c.team = idx % 2; c.hp = 100; c.alive = true; room.players.push(c);
@@ -94,6 +104,40 @@ wss.on('connection', (ws) => {
     if (m.type === 'sync_profile' && c.user && usersDB[c.user]) {
       usersDB[c.user].profile = m.profile; c.elo = m.profile.elo || 1000; return saveDB();
     }
+    if (m.type === 'create_private' || m.type === 'join_private') {
+      leaveQueues(c); leaveRoom(c);
+      if (m.name && !c.user) c.name = String(m.name).slice(0, 18);
+      c.skin = Number(m.skin) || 0;
+      let l;
+      if (m.type === 'create_private') {
+        if (lobbies.size >= 5000) return send(ws, { type: 'private_error', message: 'Нет свободных комнат' });
+        let code; do { code = String(crypto.randomInt(1000, 10000)); } while (lobbies.has(code));
+        l = { code, players: [], mapId: 0, mode: '1v1' }; lobbies.set(code, l);
+      } else {
+        const now = Date.now(); if (now - (c.lastJoin || 0) < 1000) return send(ws, { type: 'private_error', message: 'Подождите секунду' });
+        c.lastJoin = now; l = lobbies.get(String(m.code));
+        if (!l) return send(ws, { type: 'private_error', message: 'Комната не найдена' });
+        if (l.players.length >= capacity[l.mode]) return send(ws, { type: 'private_error', message: 'Комната заполнена' });
+      }
+      l.players.push(c); c.lobby = l.code; return lobbyUpdate(l);
+    }
+    if (m.type === 'private_settings' || m.type === 'start_private') {
+      const l = c.lobby && lobbies.get(c.lobby);
+      if (!l || l.players[0] !== c) return;
+      if (m.type === 'private_settings') {
+        if ([0, 1, 2].includes(m.mapId)) l.mapId = m.mapId;
+        if (Object.hasOwn(capacity, m.mode) && l.players.length <= capacity[m.mode]) l.mode = m.mode;
+        return lobbyUpdate(l);
+      }
+      if (l.players.length < 2) return send(ws, { type: 'private_error', message: 'Нужно минимум 2 игрока' });
+      lobbies.delete(l.code);
+      return createMatch(l.mode, [...l.players], l.mapId);
+    }
+    if (m.type === 'get_leaderboard') {
+      const top = Object.values(usersDB).map(u => ({ name: u.displayName, elo: Number(u.profile?.elo) || 1000, kills: Number(u.profile?.kills) || 0 }))
+        .sort((a, b) => b.elo - a.elo || b.kills - a.kills).slice(0, 10);
+      return send(ws, { type: 'leaderboard', top });
+    }
     if (m.type === 'find_match') {
       leaveQueues(c); leaveRoom(c);
       const mode = queues[m.mode] ? m.mode : 'casual';
@@ -105,6 +149,15 @@ wss.on('connection', (ws) => {
 
     const room = c.roomId ? rooms.get(c.roomId) : null;
     if (!room) return;
+    if (m.type === 'radio_msg' && [0, 1, 2, 3, 4].includes(m.i) && Date.now() - (c.lastRadio || 0) > 1000) {
+      c.lastRadio = Date.now();
+      room.players.forEach(p => { if (p !== c && p.team === c.team) send(p.ws, { type: 'radio_msg', id: c.id, i: m.i }); });
+    }
+    if (m.type === 'hp') broadcast(room, { type: 'hp', id: c.id, hp: Math.max(0, Math.min(100, Number(m.hp) || 0)) }, c.id);
+    if (m.type === 'time_up' && !room.bomb && room.timeUp !== room.round) {
+      room.timeUp = room.round; room.score[1]++;
+      broadcast(room, { type: 'round_end', winner: 1, reason: 'Время вышло', score: room.score }); setTimeout(() => nextRound(room), 4000);
+    }
     if (m.type === 'state') broadcast(room, { type: 'player_state', id: c.id, x: m.x, y: m.y, z: m.z, yaw: m.yaw, pitch: m.pitch, duck: !!m.duck, moving: !!m.moving, weapon: m.weapon || 1, skin: m.skin || 0 }, c.id);
     if (m.type === 'shoot') broadcast(room, { type: 'player_shoot', id: c.id, weapon: m.weapon, ox: m.ox, oy: m.oy, oz: m.oz, dx: m.dx, dy: m.dy, dz: m.dz }, c.id);
     if (m.type === 'hit') {
@@ -118,11 +171,6 @@ wss.on('connection', (ws) => {
         if (!room.players.some(p => p.team === 1 && p.alive)) { room.score[0]++; broadcast(room, { type: 'round_end', winner: 0, reason: 'Защита уничтожена', score: room.score }); setTimeout(() => nextRound(room), 4000); }
         else if (!room.players.some(p => p.team === 0 && p.alive) && !room.bomb) { room.score[1]++; broadcast(room, { type: 'round_end', winner: 1, reason: 'Атака уничтожена', score: room.score }); setTimeout(() => nextRound(room), 4000); }
       }
-    }
-    if (m.type === 'time_up' && !room.bomb && room.timeUp !== room.round) {
-      room.timeUp = room.round; room.score[1]++;
-      broadcast(room, { type: 'round_end', winner: 1, reason: 'Время вышло', score: room.score });
-      setTimeout(() => nextRound(room), 4000);
     }
     if (m.type === 'bomb_planted' && !room.bomb) { room.bomb = true; broadcast(room, { type: 'bomb_planted', x: m.x, z: m.z, site: m.site || 'A' }); }
     if (m.type === 'bomb_defused' && room.bomb) { room.bomb = false; room.score[1]++; broadcast(room, { type: 'round_end', winner: 1, reason: 'Заряд обезврежен', score: room.score }); setTimeout(() => nextRound(room), 4000); }

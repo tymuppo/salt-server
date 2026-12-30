@@ -1,7 +1,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), WebSocket = require('ws');
 const PORT = process.env.PORT || 8080, DB_FILE = path.join(__dirname, 'users.json');
 // Переменные окружения имеют приоритет. REST URL вашей базы выглядит как https://имя-базы.upstash.io
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://outgoing-ferret-138779' + '.upstash.io').replace(/\/+$/, '');
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://upstash.io').replace(/\/+$/, '');
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || 'gQAAAAAAAh4bAAIgcDFmNzQ5ZGY2ZGM4ZDA0M2E2OTZhM2QzY2JlNmNhMjY0Yg';
 const useRedis = !/^https?:\/\/upstash\.io$/.test(UPSTASH_URL);
 let usersDB = {}, dbReady = false, dirty = false, saving = false, saveTimer = null;
@@ -85,7 +85,7 @@ function leaveQueues(c) {
 
 function createMatch(mode, list, chosenMap, allowFpv = true) {
   const id = 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-  const mapId = chosenMap ?? Math.floor(Math.random() * 6);
+  const mapId = chosenMap ?? Math.floor(Math.random() * 7);
   const room = { id, mode, mapId, allowFpv, players: [], score: new Array(2).fill(0), round: 1, bomb: false };
 
   list.forEach((c, idx) => {
@@ -172,7 +172,7 @@ wss.on('connection', (ws) => {
       if (!l || l.players[0] !== c) return;
       if (m.type === 'private_settings') {
         if (typeof m.allowFpv === 'boolean') l.allowFpv = m.allowFpv;
-        if ([0, 1, 2, 3, 4, 5].includes(m.mapId)) l.mapId = m.mapId;
+        if ([0, 1, 2, 3, 4, 5, 6].includes(m.mapId)) l.mapId = m.mapId;
         if (Object.hasOwn(capacity, m.mode) && l.players.length <= capacity[m.mode]) l.mode = m.mode;
         return lobbyUpdate(l);
       }

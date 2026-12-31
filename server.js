@@ -1,7 +1,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), WebSocket = require('ws');
 const PORT = process.env.PORT || 8080, DB_FILE = path.join(__dirname, 'users.json');
 // Переменные окружения имеют приоритет. REST URL вашей базы выглядит как https://имя-базы.upstash.io
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://outgoing-ferret-138779' + '.upstash.io').replace(/\/+$/, '');
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://upstash.io').replace(/\/+$/, '');
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || 'gQAAAAAAAh4bAAIgcDFmNzQ5ZGY2ZGM4ZDA0M2E2OTZhM2QzY2JlNmNhMjY0Yg';
 const useRedis = !/^https?:\/\/upstash\.io$/.test(UPSTASH_URL);
 let usersDB = {}, dbReady = false, dirty = false, saving = false, saveTimer = null;
@@ -65,8 +65,9 @@ function updateQueue(mode) {
   queues[mode].forEach(c => send(c.ws, { type: 'queue_status', mode, found: queues[mode].length, needed, minStart: mode === 'casual' ? 2 : needed }));
 }
 
-const lobbies = new Map(), capacity = { '1v1': 2, '2v2': 4, 'casual': 10 };
-function lobbyUpdate(l) { l.players.forEach(p => send(p.ws, { type: 'private_lobby', code: l.code, host: p === l.players[0], mapId: l.mapId, mode: l.mode, allowFpv: l.allowFpv, players: l.players.map(x => x.name) })); }
+const lobbies = new Map(), capacity = { '1v1': 2, '2v2': 4, 'casual': 10, dm: 10, gungame: 10 };
+const free = room => room.mode === 'dm' || room.mode === 'gungame';
+function lobbyUpdate(l) { l.players.forEach(p => send(p.ws, { type: 'private_lobby', code: l.code, host: p === l.players[0], mapId: l.mapId, mode: l.mode, allowFpv: l.allowFpv, bigMap: l.bigMap, veh: l.veh, wins: l.wins, money: l.money, players: l.players.map(x => x.name) })); }
 function leaveLobby(c) {
   const l = c.lobby && lobbies.get(c.lobby); c.lobby = null;
   if (!l) return;
@@ -83,17 +84,19 @@ function leaveQueues(c) {
   if (queues.casual.length < 2 && casualTimer) { clearTimeout(casualTimer); casualTimer = null; }
 }
 
-function createMatch(mode, list, chosenMap, allowFpv = true) {
+function createMatch(mode, list, chosenMap, allowFpv = true, opt = {}) {
+  const set = { bigMap: opt.bigMap !== false, veh: opt.veh !== false && mode !== 'gungame', wins: opt.wins, money: opt.money };
+  if (mode === 'gungame') allowFpv = false;
   const id = 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   const mapId = chosenMap ?? Math.floor(Math.random() * 7);
-  const room = { id, mode, mapId, allowFpv, players: [], score: new Array(2).fill(0), round: 1, bomb: false };
+  const room = { id, mode, mapId, allowFpv, players: [], score: new Array(2).fill(0), round: 1, bomb: false, veh: {}, ...{ set } };
 
   list.forEach((c, idx) => {
-    leaveQueues(c); c.roomId = id; c.team = idx % 2; c.hp = 100; c.alive = true; room.players.push(c);
+    leaveQueues(c); c.roomId = id; c.team = idx % 2; c.frags = 0; c.hp = 100; c.alive = true; room.players.push(c);
   });
   rooms.set(id, room);
   const roster = room.players.map(p => ({ id: p.id, name: p.name, team: p.team, skin: p.skin, elo: p.elo }));
-  room.players.forEach(p => send(p.ws, { type: 'match_found', roomId: id, mode, mapId, allowFpv, yourId: p.id, yourTeam: p.team, players: roster }));
+  room.players.forEach(p => send(p.ws, { type: 'match_found', roomId: id, mode, mapId, allowFpv, ...set, yourId: p.id, yourTeam: p.team, players: roster }));
 }
 
 function checkQueues() {
@@ -108,16 +111,25 @@ function checkQueues() {
 }
 
 function nextRound(room) {
-  room.round++; room.bomb = false;
+  room.round++; room.bomb = false; room.veh = {};
   room.players.forEach(p => { p.hp = 100; p.alive = true; });
   broadcast(room, { type: 'round_start', round: room.round, score: room.score });
 }
+
+function roundEnd(room, winner, reason) {
+  room.score[winner]++;
+  broadcast(room, { type: 'round_end', winner, reason, score: room.score });
+  if (room.set.wins && room.score[winner] >= room.set.wins) { broadcast(room, { type: 'match_over', reason: 'Набрано нужное число побед', score: room.score }); rooms.delete(room.id); return; }
+  setTimeout(() => { if (rooms.has(room.id)) nextRound(room); }, 4000);
+}
+const seats = (room, i) => broadcast(room, { type: 'veh_seats', i, drv: room.veh[i].drv, pas: room.veh[i].pas });
+function unseat(room, id) { for (const [i, v] of Object.entries(room.veh)) if (v.drv === id || v.pas === id) { if (v.drv === id) v.drv = 0; else v.pas = 0; seats(room, +i); } }
 
 function leaveRoom(c) {
   if (!c.roomId) return;
   const room = rooms.get(c.roomId); c.roomId = null;
   if (!room) return;
-  room.players = room.players.filter(p => p.id !== c.id);
+  room.players = room.players.filter(p => p.id !== c.id); unseat(room, c.id);
   broadcast(room, { type: 'player_left', id: c.id, name: c.name });
   if (!room.players.some(p => p.team === 0) || !room.players.some(p => p.team === 1)) {
     broadcast(room, { type: 'match_over', reason: 'Противники покинули матч', score: room.score });
@@ -158,7 +170,7 @@ wss.on('connection', (ws) => {
       if (m.type === 'create_private') {
         if (lobbies.size >= 5000) return send(ws, { type: 'private_error', message: 'Нет свободных комнат' });
         let code; do { code = String(crypto.randomInt(1000, 10000)); } while (lobbies.has(code));
-        l = { code, players: [], mapId: 0, mode: '1v1', allowFpv: true }; lobbies.set(code, l);
+        l = { code, players: [], mapId: 0, mode: '1v1', allowFpv: true, bigMap: true, veh: true, wins: 8, money: 800 }; lobbies.set(code, l);
       } else {
         const now = Date.now(); if (now - (c.lastJoin || 0) < 1000) return send(ws, { type: 'private_error', message: 'Подождите секунду' });
         c.lastJoin = now; l = lobbies.get(String(m.code));
@@ -174,11 +186,14 @@ wss.on('connection', (ws) => {
         if (typeof m.allowFpv === 'boolean') l.allowFpv = m.allowFpv;
         if ([0, 1, 2, 3, 4, 5, 6].includes(m.mapId)) l.mapId = m.mapId;
         if (Object.hasOwn(capacity, m.mode) && l.players.length <= capacity[m.mode]) l.mode = m.mode;
+        for (const k of ['bigMap', 'veh']) if (typeof m[k] === 'boolean') l[k] = m[k];
+        if ([3, 5, 8].includes(m.wins)) l.wins = m.wins;
+        if ([800, 3000, 10000].includes(m.money)) l.money = m.money;
         return lobbyUpdate(l);
       }
       if (l.players.length < 2) return send(ws, { type: 'private_error', message: 'Нужно минимум 2 игрока' });
       lobbies.delete(l.code);
-      return createMatch(l.mode, [...l.players], l.mapId, l.allowFpv);
+      return createMatch(l.mode, [...l.players], l.mapId, l.allowFpv, l);
     }
     if (m.type === 'get_leaderboard') {
       const top = Object.values(usersDB).map(u => ({ name: u.displayName, elo: Number(u.profile?.elo) || 1000, kills: Number(u.profile?.kills) || 0 }))
@@ -201,9 +216,33 @@ wss.on('connection', (ws) => {
       room.players.forEach(p => { if (p !== c && p.team === c.team) send(p.ws, { type: 'radio_msg', id: c.id, i: m.i }); });
     }
     if (m.type === 'hp') broadcast(room, { type: 'hp', id: c.id, hp: Math.max(0, Math.min(100, Number(m.hp) || 0)) }, c.id);
-    if (m.type === 'time_up' && !room.bomb && room.timeUp !== room.round) {
-      room.timeUp = room.round; room.score[1]++;
-      broadcast(room, { type: 'round_end', winner: 1, reason: 'Время вышло', score: room.score }); setTimeout(() => nextRound(room), 4000);
+    if (m.type === 'time_up' && !free(room) && !room.bomb && room.timeUp !== room.round) {
+      room.timeUp = room.round; roundEnd(room, 1, 'Время вышло');
+    }
+    // техника: сиденья, движение, здоровье
+    if (String(m.type).startsWith('veh_')) {
+      const i = m.i;
+      if (!room.set.veh || !room.set.bigMap || ![0, 1, 2, 3].includes(i)) return;
+      const v = room.veh[i] || (room.veh[i] = { drv: 0, pas: 0, hp: i % 2 ? 150 : 80 });
+      if (m.type === 'veh_seat') {
+        if (!m.on) return unseat(room, c.id);
+        if (!c.alive || v.hp <= 0 || c.team !== (i >> 1)) return;
+        const seat = !v.drv ? 'drv' : !v.pas ? 'pas' : null;
+        if (!seat) return;
+        unseat(room, c.id); v[seat] = c.id; send(c.ws, { type: 'veh_grant', i, seat }); return seats(room, i);
+      }
+      if (v.hp <= 0) return;
+      if (m.type === 'veh_hit') {
+        const dmg = Number(m.dmg);
+        if (!(dmg > 0)) return;
+        v.hp -= Math.min(120, dmg);
+        return broadcast(room, v.hp > 0 ? { type: 'veh_hp', i, hp: v.hp } : { type: 'veh_boom', i });
+      }
+      if (v.drv !== c.id) return;
+      if (m.type === 'veh_state' && ['x', 'y', 'z', 'yaw', 'speed', 'aimYaw', 'aimPitch'].every(k => Number.isFinite(m[k]))) broadcast(room, m, c.id);
+      if (m.type === 'veh_smoke') broadcast(room, { type: 'veh_smoke', i }, c.id);
+      if (m.type === 'veh_shot' && Array.isArray(m.at) && m.at.length === 3 && m.at.every(Number.isFinite)) broadcast(room, { type: 'veh_shot', i, at: m.at }, c.id);
+      return;
     }
     // FPV-дроны: полёт, взрыв и попадания по дрону
     if (m.type === 'fpv_state' || m.type === 'fpv_boom' || m.type === 'fpv_hit') {
@@ -230,19 +269,25 @@ wss.on('connection', (ws) => {
     if (m.type === 'shoot') broadcast(room, { type: 'player_shoot', id: c.id, weapon: m.weapon, ox: m.ox, oy: m.oy, oz: m.oz, dx: m.dx, dy: m.dy, dz: m.dz }, c.id);
     if (m.type === 'hit') {
       const t = room.players.find(p => p.id === m.targetId);
-      if (!t || !t.alive || t.team === c.team) return;
+      if (!t || t === c || !t.alive || (t.team === c.team && !free(room))) return;
       const dmg = Math.max(1, Math.min(250, Number(m.dmg) || 0));
       t.hp -= dmg; send(t.ws, { type: 'took_damage', dmg, fromId: c.id, head: !!m.head });
       if (t.hp <= 0) {
         t.hp = 0; t.alive = false;
         broadcast(room, { type: 'player_killed', victimId: t.id, killerId: c.id, weapon: m.weapon || 'Оружие', head: !!m.head });
-        if (!room.players.some(p => p.team === 1 && p.alive)) { room.score[0]++; broadcast(room, { type: 'round_end', winner: 0, reason: 'Защита уничтожена', score: room.score }); setTimeout(() => nextRound(room), 4000); }
-        else if (!room.players.some(p => p.team === 0 && p.alive) && !room.bomb) { room.score[1]++; broadcast(room, { type: 'round_end', winner: 1, reason: 'Атака уничтожена', score: room.score }); setTimeout(() => nextRound(room), 4000); }
+        unseat(room, t.id);
+        if (free(room)) {
+          c.frags = (c.frags || 0) + 1;
+          if (c.frags >= (room.mode === 'dm' ? 20 : 10)) { broadcast(room, { type: 'match_over', reason: 'Победил ' + c.name, score: room.score }); room.players.forEach(p => { p.frags = 0; }); rooms.delete(room.id); return; }
+          setTimeout(() => { if (!rooms.has(room.id)) return; t.hp = 100; t.alive = true; room.players.forEach(p => send(p.ws, { type: 'respawn', id: t.id, self: p === t })); }, 3000);
+        }
+        else if (!room.players.some(p => p.team === 1 && p.alive)) roundEnd(room, 0, 'Защита уничтожена');
+        else if (!room.players.some(p => p.team === 0 && p.alive) && !room.bomb) roundEnd(room, 1, 'Атака уничтожена');
       }
     }
     if (m.type === 'bomb_planted' && !room.bomb) { room.bomb = true; broadcast(room, { type: 'bomb_planted', x: m.x, z: m.z, site: m.site || 'A' }); }
-    if (m.type === 'bomb_defused' && room.bomb) { room.bomb = false; room.score[1]++; broadcast(room, { type: 'round_end', winner: 1, reason: 'Заряд обезврежен', score: room.score }); setTimeout(() => nextRound(room), 4000); }
-    if (m.type === 'bomb_exploded' && room.bomb) { room.bomb = false; room.score[0]++; broadcast(room, { type: 'round_end', winner: 0, reason: 'Заряд взорван', score: room.score }); setTimeout(() => nextRound(room), 4000); }
+    if (m.type === 'bomb_defused' && room.bomb) { room.bomb = false; roundEnd(room, 1, 'Заряд обезврежен'); }
+    if (m.type === 'bomb_exploded' && room.bomb) { room.bomb = false; roundEnd(room, 0, 'Заряд взорван'); }
   });
   ws.on('close', () => { leaveQueues(c); leaveRoom(c); });
 });

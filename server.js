@@ -1,7 +1,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), WebSocket = require('ws');
 const PORT = process.env.PORT || 8080, DB_FILE = path.join(__dirname, 'users.json');
 // Переменные окружения имеют приоритет. REST URL вашей базы выглядит как https://имя-базы.upstash.io
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://outgoing-ferret-138779' + '.upstash.io').replace(/\/+$/, '');
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || 'https://upstash.io').replace(/\/+$/, '');
 const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || 'gQAAAAAAAh4bAAIgcDFmNzQ5ZGY2ZGM4ZDA0M2E2OTZhM2QzY2JlNmNhMjY0Yg';
 const useRedis = !/^https?:\/\/upstash\.io$/.test(UPSTASH_URL);
 let usersDB = {}, dbReady = false, dirty = false, saving = false, saveTimer = null;
@@ -96,17 +96,18 @@ function createMatch(mode, list, chosenMap, allowFpv = true, opt = {}) {
   });
   rooms.set(id, room);
   const roster = room.players.map(p => ({ id: p.id, name: p.name, team: p.team, skin: p.skin, elo: p.elo }));
-  room.players.forEach(p => send(p.ws, { type: 'match_found', roomId: id, mode, mapId, allowFpv, ...set, yourId: p.id, yourTeam: p.team, players: roster }));
+  room.players.forEach(p => send(p.ws, { type: 'match_found', roomId: id, mode, mapId, allowFpv, ...set, isPrivate: !!opt.code, yourId: p.id, yourTeam: p.team, players: roster }));
 }
 
+const casualMode = () => ['casual', 'dm', 'gungame'][crypto.randomInt(3)];
 function checkQueues() {
   while (queues['1v1'].length >= 2) createMatch('1v1', queues['1v1'].splice(0, 2));
   while (queues['2v2'].length >= 4) createMatch('2v2', queues['2v2'].splice(0, 4));
   if (queues.casual.length >= 10) {
     if (casualTimer) { clearTimeout(casualTimer); casualTimer = null; }
-    createMatch('casual', queues.casual.splice(0, 10));
+    createMatch(casualMode(), queues.casual.splice(0, 10));
   } else if (queues.casual.length >= 2 && !casualTimer) {
-    casualTimer = setTimeout(() => { casualTimer = null; if (queues.casual.length >= 2) createMatch('casual', queues.casual.splice(0, 10)); }, 8000);
+    casualTimer = setTimeout(() => { casualTimer = null; if (queues.casual.length >= 2) createMatch(casualMode(), queues.casual.splice(0, 10)); }, 8000);
   }
 }
 
